@@ -14,6 +14,7 @@ rem    拖文件夹到 bat 上：处理拖入的文件夹
 rem    命令行：split_cue.bat "D:\music\专辑" -DryRun
 rem            split_cue.bat "D:\music\专辑" -CueEncoding 1251
 rem  依赖：PowerShell 5.1、ffmpeg、ffprobe
+rem  支持外置 .cue；没有 .cue 时也会读音频内嵌的 CUESHEET 标签（FLAC 的 Vorbis comment 等）
 rem ================
 
 if "%~1"=="" cd /d "%~dp0"
@@ -316,8 +317,7 @@ function Sanitize-Name([string]$name) {
     return $r.TrimEnd(".")
 }
 
-function Parse-Cue([string]$file, [string]$forceEncoding) {
-    $text = Read-CueText $file $forceEncoding
+function Parse-CueText([string]$text) {
     $lines = $text -split "\r?\n"
     $albumPerf = $null
     $albumTitle = $null
@@ -369,6 +369,11 @@ function Parse-Cue([string]$file, [string]$forceEncoding) {
         AlbumTitle = $albumTitle; Performer = $albumPerf; Genre = $genre;
         Date = $date; Audio = $curFile; Tracks = $tracks
     }
+}
+
+function Parse-Cue([string]$file, [string]$forceEncoding) {
+    $text = Read-CueText $file $forceEncoding
+    return Parse-CueText $text
 }
 
 function Get-FolderMeta([string]$dir) {
@@ -430,6 +435,34 @@ function Add-Meta([System.Collections.ArrayList]$list, [string]$key, $value) {
     [void]$list.Add($key + "=" + [string]$value)
 }
 
+
+# ---------- 读取音频内嵌的 CUESHEET（FLAC Vorbis comment / 其它格式用 ffprobe） ----------
+function Read-EmbeddedCue([string]$audioFile) {
+    try {
+        $oldEA = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $json = & ffprobe -v error -show_entries format_tags -of json $audioFile 2>$null
+        $rc = $LASTEXITCODE
+        $ErrorActionPreference = $oldEA
+        if ($rc -ne 0 -or -not $json) { return $null }
+        $obj = ($json -join "`n") | ConvertFrom-Json
+        if (-not $obj.format.tags) { return $null }
+        $tags = @{}
+        foreach ($p in $obj.format.tags.PSObject.Properties) { $tags[$p.Name.ToUpperInvariant()] = [string]$p.Value }
+        $cue = $tags['CUESHEET']
+        if ([string]::IsNullOrWhiteSpace([string]$cue)) { return $null }
+        $disc = 1
+        $dtotal = 1
+        $dn = [string]$tags['DISCNUMBER']
+        if (-not $dn) { $dn = [string]$tags['DISC'] }
+        $dt = [string]$tags['DISCTOTAL']
+        if (-not $dt) { $dt = [string]$tags['TOTALDISCS'] }
+        if ($dn -match '^\s*(\d+)') { $disc = [int]$Matches[1] }
+        if ($dt -match '^\s*(\d+)') { $dtotal = [int]$Matches[1] }
+        return New-Object PSObject -Property @{ Text = [string]$cue; Disc = $disc; DiscTotal = $dtotal }
+    } catch { return $null }
+}
+
 if ($CueEncoding) {
     if ($CueEncoding -match '^(auto|automatic|自动.*|默认)$') { $CueEncoding = "" }
 } else {
@@ -449,7 +482,6 @@ foreach ($tool in "ffmpeg", "ffprobe") {
 }
 
 $cues = @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter "*.cue")
-if ($cues.Count -eq 0) { Fail "没有找到 .cue 文件: $root" }
 
 $groups = @{}
 foreach ($c in $cues) {
@@ -458,33 +490,87 @@ foreach ($c in $cues) {
     [void]$groups[$d].Add($c)
 }
 
+# ---------- 扫描内嵌 cuesheet 的整轨音频（没有外置 .cue 的情况） ----------
+$audioExtRegex = '^\.(flac|wav|ape|wv|tta|m4a|alac|aiff|aif|dsf|dff|mp3|ogg|oga|opus|mpc)$'
+$audioFiles = @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extension -match $audioExtRegex })
+$embedded = @{}
+foreach ($af in $audioFiles) {
+    $dir = $af.DirectoryName
+    # 已有外置 CUE 指向的音频，不再从内嵌 cuesheet 重复切一遍
+    $covered = $false
+    if ($groups.ContainsKey($dir)) {
+        foreach ($cueFile in $groups[$dir]) {
+            $ct = Read-CueText $cueFile.FullName $CueEncoding
+            if ($ct -match '(?im)^\s*FILE\s+"([^"]+)"') {
+                $refBase = [System.IO.Path]::GetFileNameWithoutExtension($Matches[1])
+                if ($refBase -ieq $af.BaseName -or [System.IO.Path]::GetFileNameWithoutExtension($cueFile.Name) -ieq $af.BaseName) { $covered = $true; break }
+            }
+        }
+    }
+    if ($covered) { continue }
+    $ec = Read-EmbeddedCue $af.FullName
+    if ($null -eq $ec) { continue }
+    if (-not $embedded.ContainsKey($dir)) { $embedded[$dir] = New-Object System.Collections.ArrayList }
+    [void]$embedded[$dir].Add((New-Object PSObject -Property @{
+        Audio = $af.FullName; Text = $ec.Text; Disc = $ec.Disc; DiscTotal = $ec.DiscTotal; Name = $af.Name
+    }))
+}
+
+if ($cues.Count -eq 0 -and $embedded.Count -eq 0) {
+    Fail "没有找到 .cue 文件，音频里也没有内嵌的 CUESHEET 标签: $root"
+}
+
+# ---------- 任务清单：外置 CUE + 内嵌 CUE ----------
+$jobs = New-Object System.Collections.ArrayList
+foreach ($dir in ($groups.Keys | Sort-Object)) {
+    $list = @($groups[$dir] | Sort-Object Name)
+    for ($di = 0; $di -lt $list.Count; $di++) {
+        [void]$jobs.Add((New-Object PSObject -Property @{
+            Kind = 'file'; Dir = $dir; CueFile = $list[$di].FullName; Disc = ($di + 1); DiscTotal = $list.Count
+        }))
+    }
+}
+foreach ($dir in ($embedded.Keys | Sort-Object)) {
+    $elist = @($embedded[$dir] | Sort-Object Name)
+    for ($ei = 0; $ei -lt $elist.Count; $ei++) {
+        $e = $elist[$ei]
+        $dt = [int]$e.DiscTotal
+        if ($dt -le 1 -and $elist.Count -gt 1) { $dt = $elist.Count }
+        [void]$jobs.Add((New-Object PSObject -Property @{
+            Kind = 'embedded'; Dir = $dir; Audio = $e.Audio; Text = $e.Text; Disc = [int]$e.Disc; DiscTotal = $dt; Name = $e.Name
+        }))
+    }
+}
+
 # ---------- 生成任务 ----------
 $tasks = New-Object System.Collections.ArrayList
 $cueCount = 0
 
-foreach ($dir in ($groups.Keys | Sort-Object)) {
-    $list = @($groups[$dir] | Sort-Object Name)
-    $discTotal = $list.Count
+foreach ($job in $jobs) {
+    $dir = $job.Dir
     $album, $event = Get-FolderMeta $dir
-    for ($di = 0; $di -lt $list.Count; $di++) {
-        $cue = $list[$di]
+    $cfg = $null
+    $cueBase = $null
+    $displayName = $null
+    $audioMap = @{}
+    $infoMap = @{}
+    $missing = @()
+
+    if ($job.Kind -eq 'file') {
+        $cue = Get-Item -LiteralPath $job.CueFile
         $cfg = Parse-Cue $cue.FullName $CueEncoding
         $cueBase = [System.IO.Path]::GetFileNameWithoutExtension($cue.Name)
-
+        $displayName = $cue.FullName
         if ($cfg.Tracks.Count -eq 0) {
             Write-Host "跳过（CUE 里没有曲目）: $($cue.Name)"
             continue
         }
-
         # 一个 CUE 可能引用多个音频文件（分轨 CUE），逐个探测
         $fileNames = @()
         foreach ($tr in $cfg.Tracks) {
             $fnm = [string]$tr.File
             if ($fileNames -notcontains $fnm) { $fileNames += $fnm }
         }
-        $audioMap = @{}
-        $infoMap = @{}
-        $missing = @()
         $allowFallback = ($fileNames.Count -le 1)
         foreach ($fnm in $fileNames) {
             $a = Find-Audio $dir $fnm $cueBase $allowFallback
@@ -503,64 +589,89 @@ foreach ($dir in ($groups.Keys | Sort-Object)) {
             Write-Host "警告（部分音频缺失或无法读取，将跳过对应曲目）: $($cue.Name)"
             Write-Host ("   未找到/无法读取: {0}" -f ($missing -join ", "))
         }
-
-        $cueAlbumTitle = $cfg.AlbumTitle
-        if (-not $cueAlbumTitle) { $cueAlbumTitle = $cueBase }
-        $outdir = Join-Path $dir (Sanitize-Name $cueAlbumTitle)
-        $cover = $null
-        foreach ($cf in "folder.jpg", "cover.jpg", "front.jpg") {
-            $p = Join-Path $dir $cf
-            if (Test-Path -LiteralPath $p) { $cover = $p; break }
+    }
+    else {
+        # 内嵌 cuesheet：音频就是这个文件本身，忽略 CUE 文本里写的 FILE 名
+        $cfg = Parse-CueText $job.Text
+        $cueBase = [System.IO.Path]::GetFileNameWithoutExtension($job.Name)
+        $displayName = ("{0}  (内嵌 cuesheet)" -f $job.Audio)
+        if ($cfg.Tracks.Count -eq 0) {
+            Write-Host "跳过（内嵌 cuesheet 里没有曲目）: $($job.Name)"
+            continue
         }
-
-        $n = $cfg.Tracks.Count
-        Write-Host ("== {0}" -f $cue.FullName)
-        Write-Host ("   CUE 编码: {0}" -f $script:LastCueEncoding)
-        foreach ($a in ($audioMap.Values | Sort-Object)) {
-            Write-Host ("   音频: {0}" -f (Split-Path -Leaf $a))
+        $fileNames = @()
+        foreach ($tr in $cfg.Tracks) {
+            $fnm = [string]$tr.File
+            if ($fileNames -notcontains $fnm) { $fileNames += $fnm }
         }
-        Write-Host ("   输出: {0}  ({1} 首)" -f $outdir, $n)
-        $cueCount++
+        $info = Get-Duration $job.Audio
+        if ($null -eq $info) {
+            Write-Host "跳过（音频无法用 ffmpeg 解码）: $($job.Name)"
+            continue
+        }
+        foreach ($fnm in $fileNames) { $audioMap[$fnm] = $job.Audio; $infoMap[$fnm] = $info }
+    }
 
-        for ($i = 0; $i -lt $n; $i++) {
-            $t = $cfg.Tracks[$i]
-            if ($null -eq $t.Index) { continue }
-            $fnm = [string]$t.File
-            if (-not $audioMap.ContainsKey($fnm)) { continue }
-            $info = [double]$infoMap[$fnm]
-            $start = [double]$t.Index / 75.0
+    $cueAlbumTitle = $cfg.AlbumTitle
+    if (-not $cueAlbumTitle) { $cueAlbumTitle = $cueBase }
+    $outdir = Join-Path $dir (Sanitize-Name $cueAlbumTitle)
+    $cover = $null
+    foreach ($cf in "folder.jpg", "cover.jpg", "front.jpg") {
+        $p = Join-Path $dir $cf
+        if (Test-Path -LiteralPath $p) { $cover = $p; break }
+    }
 
-            $sameFileNext = $false
-            if ($i + 1 -lt $n) {
-                $nt = $cfg.Tracks[$i + 1]
-                if (([string]$nt.File) -eq $fnm -and $null -ne $nt.Index) { $sameFileNext = $true }
-            }
-            if ($sameFileNext) {
-                $end = [double]$cfg.Tracks[$i + 1].Index / 75.0
-            } else {
-                $end = $info
-            }
-            if ($end -le $start) { continue }
+    $n = $cfg.Tracks.Count
+    Write-Host ("== {0}" -f $displayName)
+    if ($job.Kind -eq 'file') { Write-Host ("   CUE 编码: {0}" -f $script:LastCueEncoding) }
+    foreach ($a in ($audioMap.Values | Sort-Object -Unique)) {
+        Write-Host ("   音频: {0}" -f (Split-Path -Leaf $a))
+    }
+    Write-Host ("   输出: {0}  ({1} 首)" -f $outdir, $n)
+    $cueCount++
 
-            $artist = $t.Performer
-            if (-not $artist) { $artist = $cfg.Performer }
-            $title = $t.Title
-            if (-not $title) { $title = ("Track {0:D2}" -f $t.Num) }
+    for ($i = 0; $i -lt $n; $i++) {
+        $t = $cfg.Tracks[$i]
+        if ($null -eq $t.Index) { continue }
+        $fnm = [string]$t.File
+        if (-not $audioMap.ContainsKey($fnm)) { continue }
+        $info = [double]$infoMap[$fnm]
+        $start = [double]$t.Index / 75.0
+
+        $sameFileNext = $false
+        if ($i + 1 -lt $n) {
+            $nt = $cfg.Tracks[$i + 1]
+            if (([string]$nt.File) -eq $fnm -and $null -ne $nt.Index) { $sameFileNext = $true }
+        }
+        if ($sameFileNext) {
+            $end = [double]$cfg.Tracks[$i + 1].Index / 75.0
+        } else {
+            $end = $info
+        }
+        if ($end -le $start) { continue }
+
+        $artist = $t.Performer
+        if (-not $artist) { $artist = $cfg.Performer }
+        $title = $t.Title
+        if (-not $title) { $title = ("Track {0:D2}" -f $t.Num) }
+        if ($job.DiscTotal -gt 1) {
+            $outName = ("({0}-{1:D2}) [{2}] {3}.flac" -f $job.Disc, $t.Num, (Sanitize-Name $artist), (Sanitize-Name $title))
+        } else {
             $outName = ("({0:D2}) [{1}] {2}.flac" -f $t.Num, (Sanitize-Name $artist), (Sanitize-Name $title))
+        }
 
-            $task = New-Object PSObject -Property @{
-                Audio = $audioMap[$fnm]; Start = $start; Dur = ($end - $start);
-                Out = (Join-Path $outdir $outName);
-                Title = $title; Artist = $artist; Num = $t.Num; TrackTotal = $n;
-                Album = $album; AlbumArtist = $cfg.Performer; Date = $cfg.Date;
-                Genre = $cfg.Genre; Event = $event; Disc = ($di + 1); DiscTotal = $discTotal;
-                Cover = $cover
-            }
-            [void]$tasks.Add($task)
+        $task = New-Object PSObject -Property @{
+            Audio = $audioMap[$fnm]; Start = $start; Dur = ($end - $start);
+            Out = (Join-Path $outdir $outName);
+            Title = $title; Artist = $artist; Num = $t.Num; TrackTotal = $n;
+            Album = $album; AlbumArtist = $cfg.Performer; Date = $cfg.Date;
+            Genre = $cfg.Genre; Event = $event; Disc = $job.Disc; DiscTotal = $job.DiscTotal;
+            Cover = $cover
+        }
+        [void]$tasks.Add($task)
 
-            if ($DryRun) {
-                Write-Host ("   {0:D2}  {1,7:N2}s  {2}" -f $t.Num, $task.Dur, $outName)
-            }
+        if ($DryRun) {
+            Write-Host ("   {0:D2}  {1,7:N2}s  {2}" -f $t.Num, $task.Dur, $outName)
         }
     }
 }
